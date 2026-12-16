@@ -29,19 +29,35 @@ const FILTER_SHUFFLE: u16 = 2;
 /// is level 0).
 const MAX_TREE_DEPTH: u8 = 8;
 
+/// What a walk may unfilter beyond the rows it reads, bytes: room for a
+/// chunk larger than its dataset, as a dataset with an unlimited dimension
+/// has while it is still short. A dataset whose chunks overhang it by more
+/// than this in all is refused: unfiltering it whole for the little kept of
+/// each chunk is the cost this bounds.
+const OVERHANG_ALLOWANCE: u64 = 0x400_0000;
+
 /// What bounds one walk of a chunk B-tree, whatever the file claims.
 ///
-/// The node addresses and the level a node declares come from the file. A
-/// node listed twice, or a node listing itself, would otherwise be read once
-/// per reference: with up to 4096 entries a node and 8 levels, a file of a few
-/// kilobytes kept the reader busy for good. So a node is read once, a child
-/// sits exactly one level below its parent, and no more chunks are unfiltered
-/// than the rows read can hold.
+/// The node addresses, the level a node declares and the chunk extent come
+/// from the file. A node listed twice, or a node listing itself, would
+/// otherwise be read once per reference: with up to 4096 entries a node and 8
+/// levels, a file of a few kilobytes kept the reader busy for good. And a
+/// chunk declared far larger than its dataset is unfiltered whole for the few
+/// elements kept of it: 256 MB inflated per 56-byte leaf entry. So a node is
+/// read once, a child sits exactly one level below its parent, no more chunks
+/// are unfiltered than the rows read can hold, and the bytes unfiltered stay
+/// in proportion to the bytes read.
 struct Walk {
     /// Addresses of the nodes already read.
     nodes: HashSet<u64>,
     /// Chunks that may still be unfiltered.
     chunks_left: u64,
+    /// Bytes that may still be unfiltered.
+    bytes_left: u64,
+    /// Entries that may still be read, over every node. Nodes may overlap in
+    /// the file, each claiming 4096 entries a few bytes apart, so reading a
+    /// node once does not bound the entries read.
+    entries_left: u64,
 }
 /// Largest single chunk accepted once unfiltered, bytes.
 const MAX_CHUNK_BYTES: u64 = 0x1000_0000;
@@ -85,6 +101,16 @@ impl Geometry {
         start[0] < self.hi && start[0].saturating_add(self.chunk[0]) > self.lo
     }
 
+    /// The most entries a well-formed index holds: one a chunk of the
+    /// dataset's grid in its leaves, and no more than that at each level above.
+    fn entries(&self) -> u64 {
+        (0..self.dims)
+            .fold(1u64, |n, d| {
+                n.saturating_mul(self.dataset[d].div_ceil(self.chunk[d]))
+            })
+            .saturating_mul(u64::from(MAX_TREE_DEPTH) + 1)
+    }
+
     /// How many chunks of the dataset's grid hold any of the rows read: the
     /// most a well-formed index lists for them.
     fn chunks_holding_rows(&self) -> u64 {
@@ -95,6 +121,38 @@ impl Geometry {
         (1..self.dims).fold(rows, |n, d| {
             n.saturating_mul(self.dataset[d].div_ceil(self.chunk[d]))
         })
+    }
+
+    /// The most bytes a well-formed index has unfiltered for the rows read.
+    ///
+    /// Where the chunk is no larger than the dataset in a dimension, the
+    /// chunks holding the rows are whole in it: the extent rounded up to
+    /// chunks. Where it is larger, a single chunk spans the dimension and only
+    /// the dataset's extent is counted, so that what a chunk holds beyond its
+    /// dataset comes out of [`OVERHANG_ALLOWANCE`] and nothing else.
+    fn bytes_holding_rows(&self) -> u64 {
+        if self.hi <= self.lo {
+            return 0;
+        }
+        let whole = |extent: u64, chunk: u64| {
+            if chunk <= extent {
+                extent.div_ceil(chunk).saturating_mul(chunk)
+            } else {
+                extent
+            }
+        };
+        let rows = if self.chunk[0] <= self.dataset[0] {
+            (self.hi.div_ceil(self.chunk[0]) - self.lo / self.chunk[0])
+                .saturating_mul(self.chunk[0])
+        } else {
+            self.dataset[0]
+        };
+        (1..self.dims)
+            .fold(rows, |n, d| {
+                n.saturating_mul(whole(self.dataset[d], self.chunk[d]))
+            })
+            .saturating_mul(self.size)
+            .saturating_add(OVERHANG_ALLOWANCE)
     }
 }
 
@@ -175,10 +233,16 @@ pub(crate) fn tree(
             dims, geometry.chunk, geometry.dataset, size, filters, first, hi
         );
 
+        // No rows: nothing to read, wherever `first` falls in a chunk.
+        if count == 0 {
+            return Ok(Vec::new());
+        }
         let mut data = vec![0u8; data_len as usize];
         let mut walk = Walk {
             nodes: HashSet::new(),
             chunks_left: geometry.chunks_holding_rows(),
+            bytes_left: geometry.bytes_holding_rows(),
+            entries_left: geometry.entries(),
         };
         read_node(input, &geometry, &mut data, None, &mut walk)?;
         Ok(data)
@@ -229,6 +293,15 @@ fn read_node(
     let _address_of_left_sibling = varint_size(size_of_offsets).parse_next(input)?;
     let _address_of_right_sibling = varint_size(size_of_offsets).parse_next(input)?;
 
+    walk.entries_left = walk
+        .entries_left
+        .checked_sub(u64::from(entries_used))
+        .ok_or_else(|| {
+            crate::hdf::helpers::invalid(
+                input,
+                "Tree lists more entries than its dataset has chunks",
+            )
+        })?;
     for _ in 0..entries_used {
         // Key: chunk size on disk, filter mask, one offset per dimension
         // plus the (always zero) offset in the element-size dimension.
@@ -269,6 +342,15 @@ fn read_node(
                     "Tree lists more chunks than the rows read hold",
                 )
             })?;
+            walk.bytes_left = walk
+                .bytes_left
+                .checked_sub(geometry.elements.saturating_mul(geometry.size))
+                .ok_or_else(|| {
+                    crate::hdf::helpers::invalid(
+                        input,
+                        "Tree unfilters more bytes than the rows read hold",
+                    )
+                })?;
             info!(" chunk at {child:#x} len {chunk_bytes} start {start:?}");
             read_chunk(input, geometry, data, chunk_bytes as usize, &start)?;
         }
