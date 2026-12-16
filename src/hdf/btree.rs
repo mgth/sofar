@@ -4,6 +4,8 @@ pub(crate) use super::{
     parser::Input,
 };
 
+use std::collections::HashSet;
+
 use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 use winnow::ModalResult;
 use winnow::Parser;
@@ -23,8 +25,24 @@ pub const TREE_SIGNATURE: [u8; 4] = [0x54, 0x52, 0x45, 0x45];
 const FILTER_DEFLATE: u16 = 1;
 const FILTER_SHUFFLE: u16 = 2;
 
-/// Deepest chunk B-tree accepted (a leaf-only tree is depth 0).
+/// Highest level accepted for the root of a chunk B-tree (a leaf-only tree
+/// is level 0).
 const MAX_TREE_DEPTH: u8 = 8;
+
+/// What bounds one walk of a chunk B-tree, whatever the file claims.
+///
+/// The node addresses and the level a node declares come from the file. A
+/// node listed twice, or a node listing itself, would otherwise be read once
+/// per reference: with up to 4096 entries a node and 8 levels, a file of a few
+/// kilobytes kept the reader busy for good. So a node is read once, a child
+/// sits exactly one level below its parent, and no more chunks are unfiltered
+/// than the rows read can hold.
+struct Walk {
+    /// Addresses of the nodes already read.
+    nodes: HashSet<u64>,
+    /// Chunks that may still be unfiltered.
+    chunks_left: u64,
+}
 /// Largest single chunk accepted once unfiltered, bytes.
 const MAX_CHUNK_BYTES: u64 = 0x1000_0000;
 
@@ -65,6 +83,18 @@ impl Geometry {
     /// Whether the chunk at `start` holds any of the rows read.
     fn holds_rows(&self, start: &[u64]) -> bool {
         start[0] < self.hi && start[0].saturating_add(self.chunk[0]) > self.lo
+    }
+
+    /// How many chunks of the dataset's grid hold any of the rows read: the
+    /// most a well-formed index lists for them.
+    fn chunks_holding_rows(&self) -> u64 {
+        if self.hi <= self.lo {
+            return 0;
+        }
+        let rows = (self.hi - 1) / self.chunk[0] - self.lo / self.chunk[0] + 1;
+        (1..self.dims).fold(rows, |n, d| {
+            n.saturating_mul(self.dataset[d].div_ceil(self.chunk[d]))
+        })
     }
 }
 
@@ -146,25 +176,27 @@ pub(crate) fn tree(
         );
 
         let mut data = vec![0u8; data_len as usize];
-        read_node(input, &geometry, &mut data, 0)?;
+        let mut walk = Walk {
+            nodes: HashSet::new(),
+            chunks_left: geometry.chunks_holding_rows(),
+        };
+        read_node(input, &geometry, &mut data, None, &mut walk)?;
         Ok(data)
     }
 }
 
 /// One B-tree node at the current position: its keys and children, reading
 /// chunks at the leaves and recursing into inner nodes.
+///
+/// `level` is the level the parent expects of this node, `None` for the
+/// root, which declares its own.
 fn read_node(
     input: &mut Input,
     geometry: &Geometry,
     data: &mut [u8],
-    depth: u8,
+    level: Option<u8>,
+    walk: &mut Walk,
 ) -> ModalResult<()> {
-    if depth > MAX_TREE_DEPTH {
-        return Err(crate::hdf::helpers::invalid(
-            input,
-            "Tree deeper than supported",
-        ));
-    }
     let size_of_offsets = input.state.size_of_offsets();
 
     let _signature = literal(TREE_SIGNATURE).parse_next(input)?;
@@ -174,6 +206,21 @@ fn read_node(
         .context(StrContext::Expected("1 (raw data chunks)".into()))
         .parse_next(input)?;
     let node_level = le_u8.parse_next(input)?;
+    match level {
+        None if node_level > MAX_TREE_DEPTH => {
+            return Err(crate::hdf::helpers::invalid(
+                input,
+                "Tree deeper than supported",
+            ));
+        }
+        Some(expected) if node_level != expected => {
+            return Err(crate::hdf::helpers::invalid(
+                input,
+                "Tree node not one level below its parent",
+            ));
+        }
+        _ => {}
+    }
     let entries_used = le_u16
         .verify(|e| *e <= 0x1000)
         .context(StrContext::Label("Tree entries used"))
@@ -208,8 +255,20 @@ fn read_node(
         input.input.reset_to_start();
         let _skip = take(child as usize).parse_next(input)?;
         if node_level > 0 {
-            read_node(input, geometry, data, depth + 1)?;
+            if !walk.nodes.insert(child) {
+                return Err(crate::hdf::helpers::invalid(
+                    input,
+                    "Tree node listed twice",
+                ));
+            }
+            read_node(input, geometry, data, Some(node_level - 1), walk)?;
         } else if geometry.holds_rows(&start) {
+            walk.chunks_left = walk.chunks_left.checked_sub(1).ok_or_else(|| {
+                crate::hdf::helpers::invalid(
+                    input,
+                    "Tree lists more chunks than the rows read hold",
+                )
+            })?;
             info!(" chunk at {child:#x} len {chunk_bytes} start {start:?}");
             read_chunk(input, geometry, data, chunk_bytes as usize, &start)?;
         }
