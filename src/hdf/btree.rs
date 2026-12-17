@@ -177,12 +177,21 @@ struct Geometry {
     size: u64,
     /// Elements per chunk.
     elements: u64,
+    /// The rows of the first dimension read, `lo..hi`; every other dimension
+    /// is read whole.
+    lo: u64,
+    hi: u64,
 }
 
 impl Geometry {
     /// Check the layout against the dataspace: one chunk extent per dimension,
-    /// then the element size.
-    fn new(data_space: &DataSpace, data_layout: &DataLayout) -> ModalResult<Self> {
+    /// then the element size. `first` and `count` pick the rows read.
+    fn new(
+        data_space: &DataSpace,
+        data_layout: &DataLayout,
+        first: u64,
+        count: u64,
+    ) -> ModalResult<Self> {
         let rank = data_space.dimensionality as usize;
 
         if rank == 0 || rank > data_space.dimension_size.len() || rank >= data_layout.len() {
@@ -215,12 +224,19 @@ impl Geometry {
             stride[d] = stride[d + 1].saturating_mul(dataset[d + 1]);
         }
 
+        let hi = first
+            .checked_add(count)
+            .filter(|&hi| hi <= dataset[0])
+            .ok_or_else(|| invalid_data("chunked dataset rows"))?;
+
         Ok(Self {
             chunk,
             dataset,
             stride,
             size,
             elements,
+            lo: first,
+            hi,
         })
     }
 
@@ -228,9 +244,23 @@ impl Geometry {
         self.chunk.len()
     }
 
-    /// Bytes of the whole dataset, if it may be read into memory.
+    /// Elements of dimension `d` read: `lo..hi` of the first, all of the others.
+    fn window(&self, d: usize) -> (u64, u64) {
+        if d == 0 {
+            (self.lo, self.hi)
+        } else {
+            (0, self.dataset[d])
+        }
+    }
+
+    /// Whether the chunk at `start` holds any of the rows read.
+    fn holds_rows(&self, start: &[u64]) -> bool {
+        start[0] < self.hi && start[0].saturating_add(self.chunk[0]) > self.lo
+    }
+
+    /// Bytes of the rows read, if they may be read into memory.
     fn data_len(&self) -> ModalResult<usize> {
-        self.dataset[0]
+        (self.hi - self.lo)
             .checked_mul(self.stride[0])
             .and_then(|elements| elements.checked_mul(self.size))
             .filter(|&bytes| bytes <= MAX_DATASET_BYTES)
@@ -239,8 +269,11 @@ impl Geometry {
     }
 }
 
-/// Read indexed chunks, undoing their active filters and placing in-bounds
-/// elements at their dataspace coordinates.
+/// Read rows `first..first + count` of the first dimension of a chunked
+/// dataset, undoing the active filters of the chunks that hold them and
+/// placing in-bounds elements at their dataspace coordinates. Chunks holding
+/// none of those rows are neither read nor unfiltered. The whole dataset is
+/// `first = 0`, `count` = its first extent.
 ///
 /// The dataset may have up to four dimensions, what a `MultiSpeakerBRIR`
 /// written by netCDF4 needs: its `Data.IR` is `[M][R][E][N]`, chunked,
@@ -249,12 +282,20 @@ pub(crate) fn tree(
     data_space: &DataSpace,
     data_layout: &DataLayout,
     filters: &[u16],
+    first: u64,
+    count: u64,
 ) -> impl FnMut(&mut Input) -> ModalResult<Vec<u8>> {
     move |input| {
-        let geometry = Geometry::new(data_space, data_layout)?;
+        let geometry = Geometry::new(data_space, data_layout, first, count)?;
         let rank = geometry.rank();
-        let root = ChunkNode::read(input)?;
         let mut data = vec![0; geometry.data_len()?];
+
+        // No rows: nothing to read, wherever `first` falls in a chunk.
+        if count == 0 {
+            return Ok(data);
+        }
+
+        let root = ChunkNode::read(input)?;
 
         root.visit_leaves(input, rank, |input, entries| {
             // The trailing boundary key has no child chunk or filters to decode.
@@ -274,6 +315,11 @@ pub(crate) fn tree(
                     .parse_next(input)?;
 
                 let child_pointer = child_address(input)?;
+
+                if !geometry.holds_rows(&start) {
+                    continue;
+                }
+
                 info!(" data at {child_pointer:#x} len {size_of_chunk}");
 
                 let cp = input.checkpoint();
@@ -300,8 +346,9 @@ pub(crate) fn tree(
 }
 
 /// Undo the filters of the chunk at the cursor and scatter its elements into
-/// `data` from `start`, dropping whatever lies beyond the dataset: the edge
-/// chunks of a dataset whose extent is not a multiple of the chunk.
+/// `data` from `start`, dropping whatever lies outside the rows read or beyond
+/// the dataset: the edge chunks of a dataset whose extent is not a multiple of
+/// the chunk.
 fn read_chunk(
     input: &mut Input,
     g: &Geometry,
@@ -333,13 +380,17 @@ fn read_chunk(
     let last = g.rank() - 1;
     let run_len = g.chunk[last];
     let runs = g.elements / run_len;
-    // Elements of a run along the innermost dimension that lie in the dataset.
-    let end = g.dataset[last].saturating_sub(start[last]).min(run_len);
+    // Elements of a run along the innermost dimension that are read:
+    // `begin..end`.
+    let (lo_last, hi_last) = g.window(last);
+    let begin = lo_last.saturating_sub(start[last]).min(run_len);
+    let end = hi_last.saturating_sub(start[last]).min(run_len);
     let size = g.size as usize;
     let elements = g.elements as usize;
 
     'runs: for run in 0..runs {
-        // Row-major position of the run over the outer dimensions.
+        // Row-major position of the run over the outer dimensions, within
+        // what is read.
         let mut rest = run;
         let mut base = 0u64;
 
@@ -347,18 +398,21 @@ fn read_chunk(
             let x = start[d].saturating_add(rest % g.chunk[d]);
             rest /= g.chunk[d];
 
-            if x >= g.dataset[d] {
+            let (lo, hi) = g.window(d);
+
+            if x < lo || x >= hi {
                 continue 'runs;
             }
 
-            base = base.saturating_add(x.saturating_mul(g.stride[d]));
+            base = base.saturating_add((x - lo).saturating_mul(g.stride[d]));
         }
 
         let first = (run * run_len) as usize;
 
-        for k in 0..end {
+        for k in begin..end {
             let e = first + k as usize;
-            let at = base.saturating_add(start[last].saturating_add(k));
+            // `begin` puts `start[last] + k` at or past `lo_last`.
+            let at = base.saturating_add(start[last].saturating_add(k).saturating_sub(lo_last));
             let Some(dst) = usize::try_from(at).ok().and_then(|a| a.checked_mul(size)) else {
                 break;
             };

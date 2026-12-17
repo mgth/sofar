@@ -119,6 +119,18 @@ pub struct BinaryTree {
     pub records: Vec<Record>,
 }
 
+/// Where a dataset's elements are stored, kept so that part of them can be
+/// read later ([`super::ParsedHdf::read_rows`]).
+#[derive(Clone, Debug)]
+pub(crate) enum Storage {
+    /// One run of `size` bytes at `address`, row-major.
+    Contiguous { address: u64, size: u64 },
+    /// Chunks indexed by the version 1 B-tree at `address`, each written
+    /// through the `filters` pipeline. The object's dataspace and
+    /// `data_layout_chunk` give their shape.
+    Chunked { address: u64, filters: Vec<u16> },
+}
+
 #[derive(Clone, Debug)]
 pub struct DataObject {
     pub name: String,
@@ -139,6 +151,10 @@ pub struct DataObject {
     pub data: Vec<u8>,
     pub parsed_attributes: Vec<Attribute>,
     pub child_directories: Vec<DirectoryEntry>,
+
+    /// Where `data` came from, or would have: read or not, a dataset's
+    /// storage is kept.
+    pub(crate) storage: Option<Storage>,
 }
 
 bitflags! {
@@ -182,8 +198,10 @@ fn build_data_object_from_messages(
         data: Vec::new(),
         parsed_attributes: Vec::new(),
         child_directories: Vec::new(),
+        storage: None,
     };
     let mut chunk_address = None;
+    let mut contiguous = None;
     let mut filters = Vec::new();
 
     for message in messages {
@@ -199,6 +217,7 @@ fn build_data_object_from_messages(
                 chunk_address = Some(addr);
                 data_object.data_layout_chunk = dim;
             }
+            HeaderMessageKind::ContiguousLayout { addr, size } => contiguous = Some((addr, size)),
             HeaderMessageKind::Attribute(Some(attr)) => {
                 data_object.parsed_attributes.push(attr);
             }
@@ -206,18 +225,46 @@ fn build_data_object_from_messages(
         }
     }
 
+    let read_data = input.state.read_data();
+
+    if let Some((address, size)) = contiguous {
+        if read_data {
+            // Use absolute seek to avoid underflow when address < cur_pos
+            let cp = input.checkpoint();
+            input.input.reset_to_start();
+
+            take(address as usize).parse_next(input)?;
+            data_object.data = take(size as usize).parse_next(input)?.to_vec();
+
+            input.reset(&cp);
+        }
+
+        data_object.storage = Some(Storage::Contiguous { address, size });
+    }
+
     if let Some(address) = chunk_address
         && input.state.is_address_valid(address)
     {
-        let cp = input.checkpoint();
-        input.input.reset_to_start();
+        if read_data {
+            let rows = data_object.ds.dimension_size.first().copied().unwrap_or(0);
+            let cp = input.checkpoint();
+            input.input.reset_to_start();
 
-        take(address as usize).parse_next(input)?;
+            take(address as usize).parse_next(input)?;
 
-        data_object.data =
-            tree(&data_object.ds, &data_object.data_layout_chunk, &filters).parse_next(input)?;
+            data_object.data = tree(
+                &data_object.ds,
+                &data_object.data_layout_chunk,
+                &filters,
+                0,
+                rows,
+            )
+            .parse_next(input)?;
 
-        input.reset(&cp);
+            input.reset(&cp);
+        }
+
+        data_object.storage = Some(Storage::Chunked { address, filters });
     }
 
     Ok(data_object)

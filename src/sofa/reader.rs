@@ -72,11 +72,12 @@ impl Hrtf {
     /// Returns an error if the data is not a valid SOFA file.
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let parsed = hdf::parse_with_children(data)?;
-        Self::from_parsed_hdf(&parsed)
+        Self::from_parsed_hdf(&parsed, true)
     }
 
-    /// Build HRTF from a parsed HDF5 file.
-    fn from_parsed_hdf(parsed: &ParsedHdf<'_>) -> Result<Self> {
+    /// Build HRTF from a parsed HDF5 file; without `Data.IR`'s elements
+    /// unless `read_ir`.
+    pub(crate) fn from_parsed_hdf(parsed: &ParsedHdf<'_>, read_ir: bool) -> Result<Self> {
         let root = &parsed.root;
 
         // Check for SOFA convention attribute
@@ -98,7 +99,7 @@ impl Hrtf {
             .filter_map(|a| a.value.as_ref().map(|v| (a.name.clone(), v.clone())))
             .collect();
 
-        let (dimensions, data_ir) = Self::parse_ir(parsed)?;
+        let (dimensions, data_ir) = Self::parse_ir(parsed, read_ir)?;
 
         // Parse arrays from child objects
         let listener_position = Self::parse_array(parsed, "ListenerPosition").unwrap_or_default();
@@ -128,8 +129,9 @@ impl Hrtf {
         })
     }
 
-    /// Check the required dimension names, then read the shape and taps from `Data.IR`.
-    fn parse_ir(parsed: &ParsedHdf<'_>) -> Result<(Dimensions, Array)> {
+    /// Check the required dimension names, then read the shape and taps from `Data.IR`;
+    /// the shape alone unless `read_ir`.
+    fn parse_ir(parsed: &ParsedHdf<'_>, read_ir: bool) -> Result<(Dimensions, Array)> {
         let mut found = 0u8;
 
         // Check which dimensions exist
@@ -164,12 +166,40 @@ impl Hrtf {
             }
         }
 
-        let ir = parsed
-            .get_child("Data.IR")
+        let ir = if read_ir {
+            parsed.get_child("Data.IR")
+        } else {
+            parsed.get_child_header("Data.IR")
+        };
+        let ir = ir
             .ok_or(Error::MissingArray("Data.IR"))?
             .map_err(|err| Error::Parse(format!("Data.IR: {err}")))?;
 
-        Self::decode_ir(&ir)
+        if read_ir {
+            Self::decode_ir(&ir)
+        } else {
+            Ok((Self::stored_ir_dimensions(&ir)?, Array::default()))
+        }
+    }
+
+    /// The dimensions of a `Data.IR` left in the file: M × R × N, or
+    /// M × R × E × N where a convention measures several emitters at once
+    /// (`MultiSpeakerBRIR`).
+    fn stored_ir_dimensions(ir: &DataObject) -> Result<Dimensions> {
+        let (m, r, e, n) = match *ir.ds.dimension_size.as_slice() {
+            [m, r, n] => (m, r, 1, n),
+            [m, r, e, n] => (m, r, e, n),
+            ref shape => return Err(Error::InvalidImpulseResponseShape(shape.to_vec())),
+        };
+
+        Ok(Dimensions {
+            i: 1,
+            c: 3,
+            e: e as u32,
+            m: m as u32,
+            r: r as u32,
+            n: n as u32,
+        })
     }
 
     /// Require a nonempty M × R × N dataspace and decode exactly one coefficient per element.
@@ -321,7 +351,7 @@ impl Hrtf {
     }
 
     /// Convert raw bytes to f32 values based on data type.
-    fn convert_data_to_f32(data: &[u8], dt: &DataType) -> Option<Vec<f32>> {
+    pub(crate) fn convert_data_to_f32(data: &[u8], dt: &DataType) -> Option<Vec<f32>> {
         let class = dt.class_and_version & 0x0F;
 
         match class {
@@ -516,7 +546,7 @@ mod tests {
             .retain(|dir| dir.name != "Data.IR");
 
         assert!(matches!(
-            Hrtf::from_parsed_hdf(&file),
+            Hrtf::from_parsed_hdf(&file, true),
             Err(Error::MissingArray("Data.IR"))
         ));
     }
@@ -565,7 +595,7 @@ mod tests {
     fn measurement_delay_column_shares_each_value_between_ears() {
         let bytes = include_bytes!("../../tests/data/netcdf4_global_delay.sofa");
         let file = hdf::parse_with_children(bytes).unwrap();
-        let mut hrtf = Hrtf::from_parsed_hdf(&file).unwrap();
+        let mut hrtf = Hrtf::from_parsed_hdf(&file, true).unwrap();
 
         let mut column = file.get_child("Data.Delay").unwrap().unwrap();
         column.ds.dimension_size.swap(0, 1);

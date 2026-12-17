@@ -49,6 +49,7 @@ pub(crate) enum HeaderMessageKind {
     FilterPipeline(Vec<u16>),
     Attribute(Option<Attribute>),
     ChunkedLayout { addr: u64, dim: DataLayout },
+    ContiguousLayout { addr: u64, size: u64 },
     Continue { offset: u64, length: u64 },
     AttributeInfo(AttributeInfo),
 }
@@ -591,17 +592,13 @@ fn message_data_layout(input: &mut Input) -> ModalResult<HeaderMessageKind> {
             log::info!("CHUNK Contiguous SIZE: {data_size}");
 
             if input.state.is_address_valid(data_address) {
-                // Use absolute seek to avoid underflow when data_address < cur_pos
-                let cp = input.checkpoint();
-                input.input.reset_to_start();
-                let _skip = take(data_address as usize).parse_next(input)?;
-                let data = take(data_size as usize).parse_next(input)?;
-
-                input.reset(&cp);
-                data.to_vec()
-            } else {
-                vec![]
+                return Ok(HeaderMessageKind::ContiguousLayout {
+                    addr: data_address,
+                    size: data_size,
+                });
             }
+
+            vec![]
         }
         2 => {
             let dimensionality = le_u8
