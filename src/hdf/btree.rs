@@ -111,10 +111,15 @@ impl ChunkNode {
 
     /// Walk child pointers iteratively, visiting each leaf's records once.
     /// Internal keys delimit subtrees; their sizes and filter masks are not chunk metadata.
+    ///
+    /// No more than `entries_left` entries are read over every node. Nodes
+    /// may overlap in the file, each claiming 4096 entries a few bytes apart,
+    /// so reading a node once does not bound the entries read.
     fn visit_leaves(
         mut self,
         input: &mut Input,
         rank: usize,
+        mut entries_left: u64,
         mut visit: impl FnMut(&mut Input, u16) -> ModalResult<()>,
     ) -> ModalResult<()> {
         let key_size = 2 * size_of::<u32>() + (rank + 1) * size_of::<u64>();
@@ -122,6 +127,10 @@ impl ChunkNode {
         let mut seen = HashSet::new();
 
         loop {
+            entries_left = entries_left
+                .checked_sub(u64::from(self.entries))
+                .ok_or_else(|| invalid_data("chunk-index entry count"))?;
+
             if self.level == 0 {
                 visit(input, self.entries)?;
             } else {
@@ -164,6 +173,17 @@ fn child_address(input: &mut Input) -> ModalResult<usize> {
 
 /// Largest single chunk accepted once its filters are undone, bytes.
 const MAX_CHUNK_BYTES: u64 = 0x1000_0000;
+
+/// Highest level accepted for the root of a chunk index (a leaf-only index is
+/// level 0).
+const MAX_TREE_DEPTH: u8 = 8;
+
+/// What a walk may unfilter beyond the rows it reads, bytes: room for a chunk
+/// larger than its dataset, as a dataset with an unlimited dimension has
+/// while it is still short. A dataset whose chunks overhang it by more than
+/// this in all is refused: unfiltering it whole for the little kept of each
+/// chunk is the cost this bounds.
+const OVERHANG_ALLOWANCE: u64 = 0x400_0000;
 
 /// The shape of a chunked dataset and of its chunks.
 struct Geometry {
@@ -258,6 +278,66 @@ impl Geometry {
         start[0] < self.hi && start[0].saturating_add(self.chunk[0]) > self.lo
     }
 
+    /// The most entries a well-formed index holds: one a chunk of the
+    /// dataset's grid in its leaves, and no more than that at each level above.
+    fn entries(&self) -> u64 {
+        self.grid(0..self.rank())
+            .saturating_mul(u64::from(MAX_TREE_DEPTH) + 1)
+    }
+
+    /// Chunks of the dataset's grid across `dimensions`.
+    fn grid(&self, dimensions: std::ops::Range<usize>) -> u64 {
+        dimensions.fold(1u64, |n, d| {
+            n.saturating_mul(self.dataset[d].div_ceil(self.chunk[d]))
+        })
+    }
+
+    /// How many chunks of the dataset's grid hold any of the rows read: the
+    /// most a well-formed index lists for them.
+    fn chunks_holding_rows(&self) -> u64 {
+        if self.hi <= self.lo {
+            return 0;
+        }
+
+        let rows = (self.hi - 1) / self.chunk[0] - self.lo / self.chunk[0] + 1;
+
+        rows.saturating_mul(self.grid(1..self.rank()))
+    }
+
+    /// The most bytes a well-formed index has unfiltered for the rows read.
+    ///
+    /// Where the chunk is no larger than the dataset in a dimension, the
+    /// chunks holding the rows are whole in it: the extent rounded up to
+    /// chunks. Where it is larger, a single chunk spans the dimension and only
+    /// the dataset's extent is counted, so that what a chunk holds beyond its
+    /// dataset comes out of [`OVERHANG_ALLOWANCE`] and nothing else.
+    fn bytes_holding_rows(&self) -> u64 {
+        if self.hi <= self.lo {
+            return 0;
+        }
+
+        let whole = |extent: u64, chunk: u64| {
+            if chunk <= extent {
+                extent.div_ceil(chunk).saturating_mul(chunk)
+            } else {
+                extent
+            }
+        };
+        let rows = if self.chunk[0] <= self.dataset[0] {
+            (self.hi.div_ceil(self.chunk[0]) - self.lo / self.chunk[0])
+                .saturating_mul(self.chunk[0])
+        } else {
+            self.dataset[0]
+        };
+
+        (1..self.rank())
+            .fold(rows, |n, d| {
+                n.saturating_mul(whole(self.dataset[d], self.chunk[d]))
+            })
+            .saturating_mul(self.size)
+            .saturating_add(OVERHANG_ALLOWANCE)
+    }
+
     /// Bytes of the rows read, if they may be read into memory.
     fn data_len(&self) -> ModalResult<usize> {
         (self.hi - self.lo)
@@ -274,6 +354,14 @@ impl Geometry {
 /// placing in-bounds elements at their dataspace coordinates. Chunks holding
 /// none of those rows are neither read nor unfiltered. The whole dataset is
 /// `first = 0`, `count` = its first extent.
+///
+/// The node addresses, the level a node declares and the chunk extent come
+/// from the file, so the walk is bounded whatever they claim: beyond each node
+/// being read once, one level below its parent, it reads no more entries than
+/// the dataset's chunk grid holds, and unfilters no more chunks or bytes than
+/// the rows read hold. Without the last two, a chunk declared far larger than
+/// its dataset is unfiltered whole for the few elements kept of it, once per
+/// leaf entry: hundreds of MB inflated per 56 bytes of index.
 ///
 /// The dataset may have up to four dimensions, what a `MultiSpeakerBRIR`
 /// written by netCDF4 needs: its `Data.IR` is `[M][R][E][N]`, chunked,
@@ -295,9 +383,14 @@ pub(crate) fn tree(
             return Ok(data);
         }
 
-        let root = ChunkNode::read(input)?;
+        let root = ChunkNode::read
+            .verify(|root| root.level <= MAX_TREE_DEPTH)
+            .context(StrContext::Label("chunk-index depth"))
+            .parse_next(input)?;
+        let mut chunks_left = geometry.chunks_holding_rows();
+        let mut bytes_left = geometry.bytes_holding_rows();
 
-        root.visit_leaves(input, rank, |input, entries| {
+        root.visit_leaves(input, rank, geometry.entries(), |input, entries| {
             // The trailing boundary key has no child chunk or filters to decode.
             for _ in 0..entries {
                 let size_of_chunk = le_u32.parse_next(input)?;
@@ -319,6 +412,13 @@ pub(crate) fn tree(
                 if !geometry.holds_rows(&start) {
                     continue;
                 }
+
+                chunks_left = chunks_left
+                    .checked_sub(1)
+                    .ok_or_else(|| invalid_data("chunk-index chunk count"))?;
+                bytes_left = bytes_left
+                    .checked_sub(geometry.elements * geometry.size)
+                    .ok_or_else(|| invalid_data("chunk-index unfiltered bytes"))?;
 
                 info!(" data at {child_pointer:#x} len {size_of_chunk}");
 
