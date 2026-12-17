@@ -1,6 +1,6 @@
 use super::helpers::invalid_data;
 pub(crate) use super::{
-    data_object::{DataLayout, DataSpace},
+    data_object::{DataLayout, DataSpace, MAX_DATASET_BYTES},
     helpers::varint_size,
     parser::Input,
 };
@@ -162,49 +162,101 @@ fn child_address(input: &mut Input) -> ModalResult<usize> {
         .parse_next(input)
 }
 
+/// Largest single chunk accepted once its filters are undone, bytes.
+const MAX_CHUNK_BYTES: u64 = 0x1000_0000;
+
+/// The shape of a chunked dataset and of its chunks.
+struct Geometry {
+    /// Chunk extent per dimension, elements.
+    chunk: Vec<u64>,
+    /// Dataset extent per dimension, elements.
+    dataset: Vec<u64>,
+    /// Row-major dataset stride per dimension, elements.
+    stride: Vec<u64>,
+    /// Element size, bytes.
+    size: u64,
+    /// Elements per chunk.
+    elements: u64,
+}
+
+impl Geometry {
+    /// Check the layout against the dataspace: one chunk extent per dimension,
+    /// then the element size.
+    fn new(data_space: &DataSpace, data_layout: &DataLayout) -> ModalResult<Self> {
+        let rank = data_space.dimensionality as usize;
+
+        if rank == 0 || rank > data_space.dimension_size.len() || rank >= data_layout.len() {
+            return Err(invalid_data("chunk index dimensionality"));
+        }
+
+        let chunk: Vec<u64> = data_layout[..rank].iter().map(|&c| u64::from(c)).collect();
+        let size = u64::from(data_layout[rank]);
+        let elements = chunk
+            .iter()
+            .try_fold(1u64, |n, &c| n.checked_mul(c))
+            .unwrap_or(0);
+
+        info!("Tree elements: {elements}, size: {size}");
+
+        if elements == 0
+            || size == 0
+            || size > 0x10
+            || elements
+                .checked_mul(size)
+                .is_none_or(|bytes| bytes > MAX_CHUNK_BYTES)
+        {
+            return Err(invalid_data("chunk element count or size"));
+        }
+
+        let dataset = data_space.dimension_size[..rank].to_vec();
+        let mut stride = vec![1u64; rank];
+
+        for d in (0..rank - 1).rev() {
+            stride[d] = stride[d + 1].saturating_mul(dataset[d + 1]);
+        }
+
+        Ok(Self {
+            chunk,
+            dataset,
+            stride,
+            size,
+            elements,
+        })
+    }
+
+    fn rank(&self) -> usize {
+        self.chunk.len()
+    }
+
+    /// Bytes of the whole dataset, if it may be read into memory.
+    fn data_len(&self) -> ModalResult<usize> {
+        self.dataset[0]
+            .checked_mul(self.stride[0])
+            .and_then(|elements| elements.checked_mul(self.size))
+            .filter(|&bytes| bytes <= MAX_DATASET_BYTES)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .ok_or_else(|| invalid_data("chunked dataset byte length"))
+    }
+}
+
 /// Read indexed chunks, undoing their active filters and placing in-bounds
 /// elements at their dataspace coordinates.
+///
+/// The dataset may have up to four dimensions, what a `MultiSpeakerBRIR`
+/// written by netCDF4 needs: its `Data.IR` is `[M][R][E][N]`, chunked,
+/// deflated and shuffled, hundreds of MB.
 pub(crate) fn tree(
     data_space: &DataSpace,
     data_layout: &DataLayout,
     filters: &[u16],
 ) -> impl FnMut(&mut Input) -> ModalResult<Vec<u8>> {
     move |input| {
-        let dimensionality = data_space.dimensionality as usize;
-
-        if dimensionality > 3 {
-            return Err(invalid_data("chunk index dimensionality"));
-        }
-
+        let geometry = Geometry::new(data_space, data_layout)?;
+        let rank = geometry.rank();
         let root = ChunkNode::read(input)?;
-        let elements = data_layout
-            .iter()
-            .take(dimensionality)
-            .fold(1, |acc, x| u32::saturating_mul(acc, *x));
+        let mut data = vec![0; geometry.data_len()?];
 
-        let size = data_layout
-            .get(dimensionality)
-            .copied()
-            .ok_or_else(|| invalid_data("chunk element size"))?;
-
-        info!("Tree elements: {elements}, size: {size}");
-
-        if elements == 0 || size == 0 || elements >= 0x130000 || size > 0x10 {
-            return Err(invalid_data("chunk element count or size"));
-        }
-
-        let data_len = data_space
-            .dimension_size
-            .iter()
-            .fold(u64::from(size), |n, &dim| n.saturating_mul(dim));
-
-        if data_len > 0x1000_0000 {
-            return Err(invalid_data("chunked dataset byte length"));
-        }
-
-        let mut data = vec![0; data_len as usize];
-
-        root.visit_leaves(input, dimensionality, |input, entries| {
+        root.visit_leaves(input, rank, |input, entries| {
             // The trailing boundary key has no child chunk or filters to decode.
             for _ in 0..entries {
                 let size_of_chunk = le_u32.parse_next(input)?;
@@ -213,7 +265,7 @@ pub(crate) fn tree(
                     .context(StrContext::Label("unsupported TREE chunk filters"))
                     .parse_next(input)?;
 
-                let start: Vec<u64> = repeat(dimensionality, le_u64).parse_next(input)?;
+                let start: Vec<u64> = repeat(rank, le_u64).parse_next(input)?;
                 info!("start {start:#?}");
 
                 le_u64
@@ -228,94 +280,14 @@ pub(crate) fn tree(
                 input.input.reset_to_start();
 
                 let _skip = take(child_pointer).parse_next(input)?;
-                let chunk = take(size_of_chunk).parse_next(input)?;
-                let chunk = if encoding.checksummed {
-                    verify_fletcher32(chunk)?
-                } else {
-                    chunk
-                };
-                let olen = (elements * size) as usize;
-
-                let output = if encoding.deflated {
-                    let inflated = decompress_to_vec_zlib_with_limit(chunk, olen)
-                        .map_err(|_| invalid_data("deflated chunk data"))?;
-                    Cow::Owned(inflated)
-                } else {
-                    Cow::Borrowed(chunk)
-                };
-
-                if output.len() != olen {
-                    return Err(invalid_data("decoded chunk length"));
-                }
-
-                // Safe array access with defaults
-                let dy = data_layout.get(1).copied().unwrap_or(1) as u64;
-                let dz = data_layout.get(2).copied().unwrap_or(1) as u64;
-                let sx = data_space.dimension_size.first().copied().unwrap_or(1);
-                let sy = data_space.dimension_size.get(1).copied().unwrap_or(1);
-                let sz = data_space.dimension_size.get(2).copied().unwrap_or(1);
-                let dzy = dz * dy;
-                let szy = sz * sy;
-
-                let olen = olen as u64;
-                let size = size as u64;
-                let elements = elements as u64;
-
-                let element_and_byte = |i| {
-                    if encoding.shuffled {
-                        (i % elements, i / elements)
-                    } else {
-                        (i / size, i % size)
-                    }
-                };
-
-                match dimensionality {
-                    1 => {
-                        for i in 0..olen {
-                            let (element, b) = element_and_byte(i);
-                            let x = element + start[0];
-
-                            if x < sx {
-                                let j = x * size + b;
-                                if j < data_len {
-                                    data[j as usize] = output[i as usize];
-                                }
-                            }
-                        }
-                    }
-                    2 => {
-                        for i in 0..olen {
-                            let (mut x, b) = element_and_byte(i);
-                            let y = x % dy + start[1];
-                            x = x / dy + start[0];
-
-                            if y < sy && x < sx {
-                                let j = ((x * sy + y) * size) + b;
-                                if j < data_len {
-                                    data[j as usize] = output[i as usize];
-                                }
-                            }
-                        }
-                    }
-                    3 => {
-                        for i in 0..olen {
-                            let (mut x, b) = element_and_byte(i);
-                            let z = x % dz + start[2];
-                            let y = (x / dz) % dy + start[1];
-                            x = (x / dzy) + start[0];
-
-                            if z < sz && y < sy && x < sx {
-                                let j = (x * szy + y * sz + z) * size + b;
-                                if j < data_len {
-                                    data[j as usize] = output[i as usize];
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        return Err(invalid_data("chunk index dimensionality"));
-                    }
-                }
+                read_chunk(
+                    input,
+                    &geometry,
+                    &mut data,
+                    size_of_chunk,
+                    &encoding,
+                    &start,
+                )?;
 
                 input.reset(&cp);
             }
@@ -325,4 +297,84 @@ pub(crate) fn tree(
 
         Ok(data)
     }
+}
+
+/// Undo the filters of the chunk at the cursor and scatter its elements into
+/// `data` from `start`, dropping whatever lies beyond the dataset: the edge
+/// chunks of a dataset whose extent is not a multiple of the chunk.
+fn read_chunk(
+    input: &mut Input,
+    g: &Geometry,
+    data: &mut [u8],
+    size_of_chunk: u32,
+    encoding: &ChunkEncoding,
+    start: &[u64],
+) -> ModalResult<()> {
+    let chunk = take(size_of_chunk).parse_next(input)?;
+    let chunk = if encoding.checksummed {
+        verify_fletcher32(chunk)?
+    } else {
+        chunk
+    };
+    let olen = (g.elements * g.size) as usize;
+
+    let output = if encoding.deflated {
+        let inflated = decompress_to_vec_zlib_with_limit(chunk, olen)
+            .map_err(|_| invalid_data("deflated chunk data"))?;
+        Cow::Owned(inflated)
+    } else {
+        Cow::Borrowed(chunk)
+    };
+
+    if output.len() != olen {
+        return Err(invalid_data("decoded chunk length"));
+    }
+
+    let last = g.rank() - 1;
+    let run_len = g.chunk[last];
+    let runs = g.elements / run_len;
+    // Elements of a run along the innermost dimension that lie in the dataset.
+    let end = g.dataset[last].saturating_sub(start[last]).min(run_len);
+    let size = g.size as usize;
+    let elements = g.elements as usize;
+
+    'runs: for run in 0..runs {
+        // Row-major position of the run over the outer dimensions.
+        let mut rest = run;
+        let mut base = 0u64;
+
+        for d in (0..last).rev() {
+            let x = start[d].saturating_add(rest % g.chunk[d]);
+            rest /= g.chunk[d];
+
+            if x >= g.dataset[d] {
+                continue 'runs;
+            }
+
+            base = base.saturating_add(x.saturating_mul(g.stride[d]));
+        }
+
+        let first = (run * run_len) as usize;
+
+        for k in 0..end {
+            let e = first + k as usize;
+            let at = base.saturating_add(start[last].saturating_add(k));
+            let Some(dst) = usize::try_from(at).ok().and_then(|a| a.checked_mul(size)) else {
+                break;
+            };
+            let Some(element) = data.get_mut(dst..dst.saturating_add(size)) else {
+                break;
+            };
+
+            if encoding.shuffled {
+                for (b, byte) in element.iter_mut().enumerate() {
+                    *byte = output[b * elements + e];
+                }
+            } else {
+                element.copy_from_slice(&output[e * size..e * size + size]);
+            }
+        }
+    }
+
+    Ok(())
 }

@@ -9,7 +9,7 @@ use winnow::{ModalResult, Parser};
 use arrayvec::ArrayVec;
 use bitflags::bitflags;
 
-use crate::hdf::data_object::DataLayout;
+use crate::hdf::data_object::{DataLayout, MAX_DATASET_BYTES};
 use crate::hdf::fractal_heap::Attribute;
 use crate::hdf::gcol::gcol_read;
 
@@ -581,11 +581,11 @@ fn message_data_layout(input: &mut Input) -> ModalResult<HeaderMessageKind> {
         1 => {
             let data_address = varint_size(size_of_offsets).parse_next(input)?;
             let data_size = varint_size(size_of_lengths)
-                .verify(|sz| *sz < 0x1000_0000)
+                .verify(|sz| *sz <= MAX_DATASET_BYTES)
                 .context(StrContext::Label(
                     "Object OHDR message data layout, data size",
                 ))
-                .context(StrContext::Expected("< 0x10000000".into()))
+                .context(StrContext::Expected("<= 4 GiB".into()))
                 .parse_next(input)?;
 
             log::info!("CHUNK Contiguous SIZE: {data_size}");

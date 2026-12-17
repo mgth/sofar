@@ -24,6 +24,11 @@ pub const DATAOBJECT_MAX_DIMENSIONALITY: usize = 5;
 /// Data Layout Chunk alias
 pub(crate) type DataLayout = ArrayVec<u32, DATAOBJECT_MAX_DIMENSIONALITY>;
 
+/// Largest dataset read into memory, bytes. Room impulse response sets
+/// (`MultiSpeakerBRIR`) run to hundreds of MB; the bound only guards against
+/// a corrupt size.
+pub(crate) const MAX_DATASET_BYTES: u64 = 0x1_0000_0000;
+
 #[derive(Clone, Copy, Debug)]
 pub enum DataFormat {
     Fixed {
@@ -203,7 +208,6 @@ fn build_data_object_from_messages(
 
     if let Some(address) = chunk_address
         && input.state.is_address_valid(address)
-        && data_object.ds.dimensionality <= 3
     {
         let cp = input.checkpoint();
         input.input.reset_to_start();
