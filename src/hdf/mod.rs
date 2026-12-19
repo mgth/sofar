@@ -4,6 +4,7 @@
 //! specifically tailored for reading SOFA (Spatially Oriented Format for Acoustics) files.
 
 mod btree;
+mod btree2;
 mod data_object;
 mod fractal_heap;
 mod gcol;
