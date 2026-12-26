@@ -43,7 +43,6 @@ impl State {
         self.size_of_offsets
     }
 
-    #[allow(dead_code)]
     pub fn end_of_file_address(&self) -> u64 {
         self.end_of_file_address
     }

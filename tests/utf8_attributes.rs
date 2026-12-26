@@ -41,6 +41,14 @@ fn title(data: &[u8]) -> Result<Option<String>, String> {
         .and_then(|a| a.value.clone()))
 }
 
+fn count(data: &[u8]) -> usize {
+    sofar::hdf::parse_with_children(data)
+        .unwrap()
+        .root
+        .parsed_attributes
+        .len()
+}
+
 fn with_bit_field(bytes: [u8; 3]) -> Vec<u8> {
     let mut data = fixture();
     let at = bit_field_at(&data);
@@ -62,6 +70,9 @@ fn a_utf8_or_padded_string_attribute_is_read() {
     }
 }
 
+/// A bit field with a reserved bit set, or a padding or character set
+/// HDF5 does not define, is no string this reader knows: the attribute is
+/// not read, and the file's other attributes are.
 #[test]
 fn the_reserved_bits_are_still_checked() {
     for bytes in [
@@ -70,6 +81,8 @@ fn the_reserved_bits_are_still_checked() {
         [0x03, 0, 0],
         [0x20, 0, 0],
     ] {
-        assert!(title(&with_bit_field(bytes)).is_err(), "{bytes:02x?}");
+        let data = with_bit_field(bytes);
+        assert_eq!(title(&data), Ok(None), "{bytes:02x?}");
+        assert_eq!(count(&data), count(&fixture()) - 1, "{bytes:02x?}");
     }
 }

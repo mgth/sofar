@@ -11,6 +11,7 @@ use arrayvec::ArrayVec;
 use bitflags::bitflags;
 
 use super::btree::tree;
+use super::btree2;
 use super::fractal_heap::{Attribute, DirectoryEntry, FractalHeap, fractal_heap_read};
 use super::ohdr_message::{HeaderMessage, HeaderMessageKind, collect_all_messages};
 
@@ -342,7 +343,11 @@ pub(crate) fn data_object(
             input.input.reset_to_start();
             take(data_object.ai.fractal_heap_address as usize).parse_next(input)?;
 
-            let (heap, heap_data) = fractal_heap_read.parse_next(input)?;
+            let (heap, heap_data) = fractal_heap_read(
+                input,
+                data_object.ai.attribute_name_btree,
+                btree2::ATTRIBUTE_NAMES,
+            )?;
             data_object.attributes_heap = heap;
             data_object.parsed_attributes.extend(heap_data.attributes);
 
@@ -358,7 +363,11 @@ pub(crate) fn data_object(
             input.input.reset_to_start();
             take(data_object.li.fractal_heap_address as usize).parse_next(input)?;
 
-            let (heap, heap_data) = fractal_heap_read.parse_next(input)?;
+            let (heap, heap_data) = fractal_heap_read(
+                input,
+                data_object.li.address_btree_index,
+                btree2::LINK_NAMES,
+            )?;
             data_object.objects_heap = heap;
             data_object.child_directories.extend(heap_data.directories);
 
